@@ -3,10 +3,12 @@
 `pau` (Podman Auto-Update) is a standalone Go CLI wrapper for updating systemd-managed Podman containers in parallel with live terminal progress bars.
 
 ```text
-[+] Updating 3/4 · 1 up to date (4.2s)
+[+] Updating 4/5 · 1 up to date (4.2s)
  ⠋ jellyfin     Downloading ████████████░░░░░░░░ 42.1 MiB / 70.0 MiB   4.2s
  ✔ caddy        Updated                                                2.8s
- ✔ postgres (+1) Updated                                               3.1s
+ ✔ postgres:16  Pulled                                                 1.9s
+   ✔ pg-app-a   Updated                                                3.1s
+   ✔ pg-app-b   Updated                                                3.6s
 ```
 
 ## Platform & Requirements
@@ -144,8 +146,8 @@ WantedBy=timers.target
 
 ## Known Limitations
 
-* **Shared-image deduplication (`+N`)**: Multiple running containers sharing the same image and authfile are pulled once and displayed as `<name> (+N)` in the progress UI.
-* **`local` policy reporting**: Containers with `AutoUpdate=local` are checked in parallel without live progress bars and appear only in the post-run summary or `--format` report when updated.
+* **Shared-image deduplication**: Multiple running containers sharing the same image are pulled once under a parent image row (explicit per-container `io.containers.autoupdate.authfile` labels override the default authfile, with a `stderr` warning if distinct explicit labels conflict) and restarted sequentially per unit underneath. If a unit rolls back the shared image tag, remaining unstarted siblings referencing that image are skipped.
+* **`local` policy reporting**: Containers with `AutoUpdate=local` are inspected and restarted sequentially in a background goroutine concurrently with registry pulls (without live progress bars) and appear only in the post-run summary or `--format` report when an update is attempted (updated, rolled back, or failed).
 * **Running systemd containers only**: Like `podman auto-update`, `pau` only inspects running containers that carry both `io.containers.autoupdate` and `PODMAN_SYSTEMD_UNIT`.
 
 ## License

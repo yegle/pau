@@ -117,6 +117,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	for _, w := range discovered.Warnings {
+		fmt.Fprintln(os.Stderr, w)
+	}
+
 	if len(discovered.Targets) == 0 && len(discovered.LocalContainers) == 0 {
 		writeEmptyDiscovery(os.Stdout, jsonMode, cfg.rootless)
 		return
@@ -129,7 +133,7 @@ func main() {
 		localWG.Go(func() {
 			staleLocals := selectUpdatedLocalContainers(ctx, cfg.podmanBin, discovered.LocalContainers)
 			if len(staleLocals) > 0 {
-				updater.UpdateContainers(ctx, staleLocals)
+				updater.UpdateUnits(ctx, staleLocals, nil)
 			}
 		})
 	}
@@ -143,63 +147,30 @@ func main() {
 	var canceled bool
 	var uiErr error
 	if len(discovered.Targets) > 0 {
-		snaps, canceled, uiErr = RunUI(ctx, cancel, uiOut, discovered.Targets, cfg.plain, cfg.noRestart, func(onUpdate func(int, PullSnapshot)) {
-			sem := make(chan struct{}, max(runtime.NumCPU(), 1))
-			var wg sync.WaitGroup
+		snaps, canceled, uiErr = RunUI(ctx, cancel, uiOut, discovered.Targets, cfg.plain, cfg.noRestart,
+			func(onPull func(int, PullSnapshot, []ContainerSnapshot), onContainer func(int, int, ContainerSnapshot)) {
+				sem := make(chan struct{}, max(runtime.NumCPU(), 1))
+				pullFn := func(ctx context.Context, t PullTarget, onTick func(PullSnapshot)) PullSnapshot {
+					return RunPull(ctx, cfg.podmanBin, t, cfg.tlsVerify, onTick)
+				}
+				var wg sync.WaitGroup
 
-			for i, target := range discovered.Targets {
-				wg.Add(1)
-				go func(idx int, t PullTarget) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-					case <-ctx.Done():
-						return
-					}
+				for i, target := range discovered.Targets {
+					wg.Go(func() {
+						runTargetWorker(ctx, cfg, sem, target, pullFn, updater,
+							func(s PullSnapshot, ctrs []ContainerSnapshot) {
+								onPull(i, s, ctrs)
+							},
+							func(ctrIdx int, cs ContainerSnapshot) {
+								onContainer(i, ctrIdx, cs)
+							},
+						)
+					})
+				}
 
-					snap := func() PullSnapshot {
-						defer func() { <-sem }()
-						return RunPull(ctx, cfg.podmanBin, t, cfg.tlsVerify, func(s PullSnapshot) {
-							onUpdate(idx, s)
-						})
-					}()
-
-					if snap.State != StatePulled || cfg.noRestart || ctx.Err() != nil {
-						onUpdate(idx, snap)
-						return
-					}
-
-					stale := selectUpdatedContainersForTarget(t, snap)
-					if len(stale) == 0 {
-						snap.State = StateUpToDate
-						onUpdate(idx, snap)
-						return
-					}
-
-					restarting := snap
-					restarting.State = StateRestarting
-					restarting.Stage = "Restarting"
-					restarting.FinishedAt = time.Time{}
-					onUpdate(idx, restarting)
-
-					failed, errMsg := updater.UpdateContainers(ctx, stale)
-					if !failed && ctx.Err() != nil {
-						return
-					}
-					finalSnap := snap
-					finalSnap.FinishedAt = time.Now()
-					if failed {
-						finalSnap.State = StateError
-						finalSnap.ErrorMsg = errMsg
-					} else {
-						finalSnap.State = StateUpdated
-					}
-					onUpdate(idx, finalSnap)
-				}(i, target)
-			}
-
-			wg.Wait()
-		})
+				wg.Wait()
+			},
+		)
 	}
 	localWG.Wait()
 
@@ -253,6 +224,141 @@ func main() {
 
 	if pullErrors > 0 || updater.Failed() {
 		os.Exit(1)
+	}
+}
+
+func runTargetWorker(
+	ctx context.Context,
+	cfg config,
+	sem chan struct{},
+	target PullTarget,
+	pullFn func(context.Context, PullTarget, func(PullSnapshot)) PullSnapshot,
+	updater *unitUpdater,
+	onPull func(PullSnapshot, []ContainerSnapshot),
+	onContainer func(int, ContainerSnapshot),
+) {
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	snap := func() PullSnapshot {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+		return pullFn(ctx, target, func(s PullSnapshot) {
+			onPull(s, nil)
+		})
+	}()
+
+	containers := make([]ContainerSnapshot, len(target.Containers))
+	switch snap.State {
+	case StateError:
+		cs := ContainerSnapshot{
+			State:      ContainerError,
+			Detail:     snap.ErrorMsg,
+			StartedAt:  snap.StartedAt,
+			FinishedAt: snap.FinishedAt,
+		}
+		for i := range containers {
+			containers[i] = cs
+		}
+		onPull(snap, containers)
+		return
+	case StateUpToDate:
+		cs := ContainerSnapshot{
+			State:      ContainerUpToDate,
+			StartedAt:  snap.StartedAt,
+			FinishedAt: snap.FinishedAt,
+		}
+		for i := range containers {
+			containers[i] = cs
+		}
+		onPull(snap, containers)
+		return
+	case StatePulled:
+		stale, staleIdx, upToDateIdx := partitionTargetContainers(target, snap)
+		if len(stale) == 0 {
+			snap.State = StateUpToDate
+			cs := ContainerSnapshot{
+				State:      ContainerUpToDate,
+				StartedAt:  snap.StartedAt,
+				FinishedAt: snap.FinishedAt,
+			}
+			for i := range containers {
+				containers[i] = cs
+			}
+			onPull(snap, containers)
+			return
+		}
+
+		for _, idx := range upToDateIdx {
+			containers[idx] = ContainerSnapshot{
+				State:      ContainerUpToDate,
+				StartedAt:  snap.StartedAt,
+				FinishedAt: snap.FinishedAt,
+			}
+		}
+
+		if cfg.noRestart {
+			for _, idx := range staleIdx {
+				containers[idx] = ContainerSnapshot{
+					State:      ContainerPulled,
+					StartedAt:  snap.StartedAt,
+					FinishedAt: snap.FinishedAt,
+				}
+			}
+			onPull(snap, containers)
+			return
+		}
+
+		if ctx.Err() != nil {
+			for _, idx := range staleIdx {
+				containers[idx] = ContainerSnapshot{
+					State:     ContainerPending,
+					StartedAt: snap.StartedAt,
+				}
+			}
+			onPull(snap, containers)
+			return
+		}
+
+		if len(target.Containers) == 1 {
+			containers[0] = ContainerSnapshot{
+				State:     ContainerRestarting,
+				StartedAt: snap.StartedAt,
+			}
+		} else {
+			for _, idx := range staleIdx {
+				containers[idx] = ContainerSnapshot{
+					State:     ContainerPending,
+					StartedAt: snap.StartedAt,
+				}
+			}
+		}
+		onPull(snap, containers)
+
+		updater.UpdateUnits(ctx, stale, func(unit string, state ContainerState, detail string) {
+			var finishedAt time.Time
+			switch state {
+			case ContainerUpdated, ContainerSkipped, ContainerError:
+				finishedAt = time.Now()
+			}
+			cs := ContainerSnapshot{
+				State:      state,
+				Detail:     detail,
+				StartedAt:  snap.StartedAt,
+				FinishedAt: finishedAt,
+			}
+			for _, idx := range staleIdx {
+				if target.Containers[idx].Unit == unit {
+					onContainer(idx, cs)
+				}
+			}
+		})
 	}
 }
 

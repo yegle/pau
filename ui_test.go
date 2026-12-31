@@ -18,8 +18,16 @@ import (
 
 func TestPullModelUpdateAndView(t *testing.T) {
 	targets := []PullTarget{
-		{DisplayName: "nginx", Image: "docker.io/library/nginx:latest"},
-		{DisplayName: "redis", Image: "docker.io/library/redis:latest"},
+		{
+			DisplayName: "nginx",
+			Image:       "docker.io/library/nginx:latest",
+			Containers:  []ContainerInfo{{Name: "nginx", Unit: "nginx.service"}},
+		},
+		{
+			DisplayName: "redis",
+			Image:       "docker.io/library/redis:latest",
+			Containers:  []ContainerInfo{{Name: "redis", Unit: "redis.service"}},
+		},
 	}
 
 	canceled := false
@@ -33,7 +41,7 @@ func TestPullModelUpdateAndView(t *testing.T) {
 	now := time.Now()
 	const mib = 1 << 20
 	next, _ = m.Update(pullUpdateMsg{
-		idx: 0,
+		targetIdx: 0,
 		snap: PullSnapshot{
 			State:        StateRunning,
 			Stage:        "Downloading",
@@ -45,12 +53,17 @@ func TestPullModelUpdateAndView(t *testing.T) {
 	m = next.(pullModel)
 
 	next, _ = m.Update(pullUpdateMsg{
-		idx: 1,
+		targetIdx: 1,
 		snap: PullSnapshot{
 			State:      StateUpToDate,
 			StartedAt:  now,
 			FinishedAt: now.Add(500 * time.Millisecond),
 		},
+		containers: []ContainerSnapshot{{
+			State:      ContainerUpToDate,
+			StartedAt:  now,
+			FinishedAt: now.Add(500 * time.Millisecond),
+		}},
 	})
 	m = next.(pullModel)
 
@@ -68,14 +81,18 @@ func TestPullModelUpdateAndView(t *testing.T) {
 		t.Fatalf("expected up-to-date image 'redis' to disappear from view, got:\n%s", view)
 	}
 
-	// Transition nginx to Restarting, then Updated
+	// Transition nginx directly into Restarting via atomic terminal pullUpdateMsg, then Updated
 	next, _ = m.Update(pullUpdateMsg{
-		idx: 0,
+		targetIdx: 0,
 		snap: PullSnapshot{
-			State:     StateRestarting,
-			Stage:     "Restarting",
-			StartedAt: now,
+			State:      StatePulled,
+			StartedAt:  now,
+			FinishedAt: now.Add(time.Second),
 		},
+		containers: []ContainerSnapshot{{
+			State:     ContainerRestarting,
+			StartedAt: now,
+		}},
 	})
 	m = next.(pullModel)
 	view = m.View().Content
@@ -86,10 +103,11 @@ func TestPullModelUpdateAndView(t *testing.T) {
 		t.Fatalf("expected restarting target to not count as done yet, got:\n%s", view)
 	}
 
-	next, _ = m.Update(pullUpdateMsg{
-		idx: 0,
-		snap: PullSnapshot{
-			State:      StateUpdated,
+	next, _ = m.Update(containerUpdateMsg{
+		targetIdx:    0,
+		containerIdx: 0,
+		snap: ContainerSnapshot{
+			State:      ContainerUpdated,
 			StartedAt:  now,
 			FinishedAt: now.Add(2 * time.Second),
 		},
@@ -103,12 +121,17 @@ func TestPullModelUpdateAndView(t *testing.T) {
 	// Verify noRestart=true retains Pulling/Pulled header verbs
 	mNoRestart := newPullModel(targets, nil, true)
 	next, _ = mNoRestart.Update(pullUpdateMsg{
-		idx: 1,
+		targetIdx: 1,
 		snap: PullSnapshot{
 			State:      StateUpToDate,
 			StartedAt:  now,
 			FinishedAt: now.Add(500 * time.Millisecond),
 		},
+		containers: []ContainerSnapshot{{
+			State:      ContainerUpToDate,
+			StartedAt:  now,
+			FinishedAt: now.Add(500 * time.Millisecond),
+		}},
 	})
 	mNoRestart = next.(pullModel)
 	view = mNoRestart.View().Content
@@ -116,12 +139,17 @@ func TestPullModelUpdateAndView(t *testing.T) {
 		t.Fatalf("expected header '[+] Pulling 1/2' with noRestart=true, got:\n%s", view)
 	}
 	next, _ = mNoRestart.Update(pullUpdateMsg{
-		idx: 0,
+		targetIdx: 0,
 		snap: PullSnapshot{
 			State:      StatePulled,
 			StartedAt:  now,
 			FinishedAt: now.Add(time.Second),
 		},
+		containers: []ContainerSnapshot{{
+			State:      ContainerPulled,
+			StartedAt:  now,
+			FinishedAt: now.Add(time.Second),
+		}},
 	})
 	mNoRestart = next.(pullModel)
 	view = mNoRestart.View().Content
@@ -144,76 +172,300 @@ func TestPullModelUpdateAndView(t *testing.T) {
 	}
 }
 
+func TestPullModelSharedImageRowsAndStates(t *testing.T) {
+	now := time.Now()
+	const mib = 1 << 20
+
+	sharedTarget := PullTarget{
+		DisplayName: "nginx:latest",
+		Image:       "docker.io/library/nginx:latest",
+		Containers: []ContainerInfo{
+			{Name: "web-a", Unit: "web-a.service"},
+			{Name: "web-b", Unit: "web-b.service"},
+			{Name: "web-c", Unit: "web-c.service"},
+		},
+	}
+
+	t.Run("parent pull progress with pending children and column alignment", func(t *testing.T) {
+		m := newPullModel([]PullTarget{sharedTarget}, nil, false)
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		m = next.(pullModel)
+		next, _ = m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap: PullSnapshot{
+				State:        StateRunning,
+				Stage:        "Downloading",
+				CurrentBytes: 5 * mib,
+				TotalBytes:   10 * mib,
+				StartedAt:    now,
+			},
+		})
+		m = next.(pullModel)
+
+		plain := ansiRE.ReplaceAllString(m.View().Content, "")
+		lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+		if len(lines) != 5 {
+			t.Fatalf("expected header + parent + 3 children (5 lines), got %d:\n%s", len(lines), plain)
+		}
+		if !strings.Contains(lines[0], "[+] Updating 0/3") {
+			t.Errorf("expected container-counted header 0/3, got %q", lines[0])
+		}
+		if !strings.Contains(lines[1], "nginx:latest") || !strings.Contains(lines[1], "5.0 MiB / 10.0 MiB") {
+			t.Errorf("unexpected parent row: %q", lines[1])
+		}
+		parentDetailCol := lipgloss.Width(lines[1][:strings.Index(lines[1], "Downloading")])
+		for i, name := range []string{"web-a", "web-b", "web-c"} {
+			row := lines[2+i]
+			if !strings.HasPrefix(row, "   · "+name) {
+				t.Errorf("expected 2-space-indented pending row for %s, got %q", name, row)
+			}
+			childDetailCol := lipgloss.Width(row[:strings.Index(row, "(pending)")])
+			if childDetailCol != parentDetailCol {
+				t.Errorf("detail column mismatch: parent col=%d child col=%d\nparent: %q\nchild:  %q",
+					parentDetailCol, childDetailCol, lines[1], row)
+			}
+			// Pending child inherits pullSnaps[0].StartedAt so it displays elapsed time.
+			if !strings.HasSuffix(strings.TrimSpace(row), "s") {
+				t.Errorf("expected pending child row to show elapsed time inherited from pull start, got %q", row)
+			}
+		}
+	})
+
+	t.Run("partial up-to-date hides child and full up-to-date hides block", func(t *testing.T) {
+		m := newPullModel([]PullTarget{sharedTarget}, nil, true)
+		next, _ := m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap:      PullSnapshot{State: StatePulled, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerPulled, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerPulled, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			},
+		})
+		m = next.(pullModel)
+		plain := ansiRE.ReplaceAllString(m.View().Content, "")
+		if !strings.Contains(plain, "[+] Pulled 3/3") || !strings.Contains(plain, "1 up to date") {
+			t.Fatalf("unexpected header:\n%s", plain)
+		}
+		if strings.Contains(plain, "web-a") {
+			t.Fatalf("expected up-to-date child web-a to be hidden:\n%s", plain)
+		}
+		if !strings.Contains(plain, "nginx:latest") || !strings.Contains(plain, "web-b") || !strings.Contains(plain, "web-c") {
+			t.Fatalf("expected parent and stale children visible:\n%s", plain)
+		}
+
+		// All up-to-date hides the entire block.
+		next, _ = m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap:      PullSnapshot{State: StateUpToDate, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			},
+		})
+		m = next.(pullModel)
+		plain = ansiRE.ReplaceAllString(m.View().Content, "")
+		if strings.Contains(plain, "nginx:latest") || !strings.Contains(plain, "3 up to date") {
+			t.Fatalf("expected full block hidden with 3 up to date:\n%s", plain)
+		}
+	})
+
+	t.Run("restart, rolling back, rollback errors, and skipped transitions", func(t *testing.T) {
+		m := newPullModel([]PullTarget{sharedTarget}, nil, false)
+		next, _ := m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap:      PullSnapshot{State: StatePulled, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerUpdated, StartedAt: now, FinishedAt: now.Add(2 * time.Second)},
+				{State: ContainerRollingBack, StartedAt: now},
+				{State: ContainerSkipped, StartedAt: now, FinishedAt: now.Add(2 * time.Second)},
+			},
+		})
+		m = next.(pullModel)
+		raw := m.View().Content
+		plain := ansiRE.ReplaceAllString(raw, "")
+		if !strings.Contains(plain, "[+] Updating 2/3") {
+			t.Fatalf("expected Rolling back child not to count as done (2/3), got:\n%s", plain)
+		}
+		if !strings.Contains(plain, "Rolling back...") || !strings.Contains(raw, "\x1b[33m") {
+			t.Fatalf("expected yellow 'Rolling back...' row, got raw=%q", raw)
+		}
+		if !strings.Contains(plain, "Skipped") {
+			t.Fatalf("expected 'Skipped' child row, got:\n%s", plain)
+		}
+
+		next, _ = m.Update(containerUpdateMsg{
+			targetIdx:    0,
+			containerIdx: 1,
+			snap:         ContainerSnapshot{State: ContainerError, Detail: "rolled back (restart failed)", StartedAt: now, FinishedAt: now.Add(3 * time.Second)},
+		})
+		m = next.(pullModel)
+		plain = ansiRE.ReplaceAllString(m.View().Content, "")
+		if !strings.Contains(plain, "[+] Updated 3/3") || !strings.Contains(plain, "Error: rolled back (restart failed)") {
+			t.Fatalf("expected rolled back error completion, got:\n%s", plain)
+		}
+
+		next, _ = m.Update(containerUpdateMsg{
+			targetIdx:    0,
+			containerIdx: 1,
+			snap:         ContainerSnapshot{State: ContainerError, Detail: "rollback failed", StartedAt: now, FinishedAt: now.Add(3 * time.Second)},
+		})
+		m = next.(pullModel)
+		plain = ansiRE.ReplaceAllString(m.View().Content, "")
+		if !strings.Contains(plain, "Error: rollback failed") {
+			t.Fatalf("expected 'Error: rollback failed', got:\n%s", plain)
+		}
+	})
+
+	t.Run("pull failure wording and sanitizeLine fallback", func(t *testing.T) {
+		single := PullTarget{
+			DisplayName: "caddy",
+			Image:       "docker.io/library/caddy:2",
+			Containers:  []ContainerInfo{{Name: "caddy", Unit: "caddy.service"}},
+		}
+		m := newPullModel([]PullTarget{sharedTarget, single}, nil, false)
+		next, _ := m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap:      PullSnapshot{State: StateError, ErrorMsg: "dial\n\x1b[31mtcp\x00 timeout", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerError, Detail: "dial\n\x1b[31mtcp\x00 timeout", StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerError, Detail: "dial\n\x1b[31mtcp\x00 timeout", StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerError, Detail: "dial\n\x1b[31mtcp\x00 timeout", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			},
+		})
+		m = next.(pullModel)
+		next, _ = m.Update(pullUpdateMsg{
+			targetIdx: 1,
+			snap:      PullSnapshot{State: StateError, ErrorMsg: "  \n\t\x1b[31m  ", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerError, Detail: "  \n\t\x1b[31m  ", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			},
+		})
+		m = next.(pullModel)
+
+		plain := ansiRE.ReplaceAllString(m.View().Content, "")
+		lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+		if len(lines) != 6 {
+			t.Fatalf("expected 6 sanitized single-line rows, got %d:\n%s", len(lines), plain)
+		}
+		if !strings.Contains(lines[1], "pull failed: dial tcp timeout") {
+			t.Errorf("expected sanitized parent pull failure, got %q", lines[1])
+		}
+		if !strings.Contains(lines[2], "aborted, nothing changed") {
+			t.Errorf("expected child 'aborted, nothing changed', got %q", lines[2])
+		}
+		if !strings.Contains(lines[5], "Error: pull failed") {
+			t.Errorf("expected N==1 whitespace-only error to fall back to 'Error: pull failed', got %q", lines[5])
+		}
+
+		// Empty parent pull error renders "pull failed" without trailing colon.
+		next, _ = m.Update(pullUpdateMsg{
+			targetIdx: 0,
+			snap:      PullSnapshot{State: StateError, ErrorMsg: "", StartedAt: now, FinishedAt: now.Add(time.Second)},
+			containers: []ContainerSnapshot{
+				{State: ContainerError, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerError, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				{State: ContainerError, StartedAt: now, FinishedAt: now.Add(time.Second)},
+			},
+		})
+		m = next.(pullModel)
+		plain = ansiRE.ReplaceAllString(m.View().Content, "")
+		if strings.Contains(plain, "pull failed:") || !strings.Contains(plain, "pull failed") {
+			t.Fatalf("expected empty parent error without colon, got:\n%s", plain)
+		}
+	})
+}
+
 func TestRunPlainUIHeaderAndUpdates(t *testing.T) {
 	targets := []PullTarget{
-		{DisplayName: "nginx", Image: "docker.io/library/nginx:latest"},
-		{DisplayName: "redis", Image: "docker.io/library/redis:latest"},
-		{DisplayName: "caddy", Image: "docker.io/library/caddy:latest"},
+		{
+			DisplayName: "nginx:latest",
+			Image:       "docker.io/library/nginx:latest",
+			Containers: []ContainerInfo{
+				{Name: "web-a", Unit: "web-a.service"},
+				{Name: "web-b", Unit: "web-b.service"},
+			},
+		},
+		{
+			DisplayName: "redis",
+			Image:       "docker.io/library/redis:latest",
+			Containers:  []ContainerInfo{{Name: "redis", Unit: "redis.service"}},
+		},
+		{
+			DisplayName: "caddy",
+			Image:       "docker.io/library/caddy:latest",
+			Containers:  []ContainerInfo{{Name: "caddy", Unit: "caddy.service"}},
+		},
 	}
 	now := time.Now()
 
-	t.Run("noRestart false uses Updating header and Updated lines", func(t *testing.T) {
+	t.Run("noRestart false uses Updating container header and flat lines", func(t *testing.T) {
 		var buf bytes.Buffer
-		runPlainUI(&buf, targets, false, func(onUpdate func(idx int, snap PullSnapshot)) {
+		runPlainUI(&buf, targets, false, func(onContainer func(targetIdx, containerIdx int, snap ContainerSnapshot)) {
 			var wg sync.WaitGroup
 			wg.Go(func() {
-				onUpdate(0, PullSnapshot{State: StateRunning, StartedAt: now})
-				onUpdate(0, PullSnapshot{State: StateRestarting, StartedAt: now})
-				onUpdate(0, PullSnapshot{State: StateUpdated, StartedAt: now, FinishedAt: now.Add(time.Second)})
+				onContainer(0, 0, ContainerSnapshot{State: ContainerRestarting, StartedAt: now})
+				onContainer(0, 0, ContainerSnapshot{State: ContainerUpdated, StartedAt: now, FinishedAt: now.Add(time.Second)})
+				onContainer(0, 1, ContainerSnapshot{State: ContainerSkipped, StartedAt: now, FinishedAt: now.Add(time.Second)})
 			})
 			wg.Go(func() {
-				onUpdate(1, PullSnapshot{State: StateUpToDate, StartedAt: now, FinishedAt: now.Add(500 * time.Millisecond)})
+				onContainer(1, 0, ContainerSnapshot{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(500 * time.Millisecond)})
 			})
 			wg.Go(func() {
-				onUpdate(2, PullSnapshot{State: StateError, ErrorMsg: "restart failed", StartedAt: now, FinishedAt: now.Add(2 * time.Second)})
+				onContainer(2, 0, ContainerSnapshot{State: ContainerError, Detail: "restart\nfailed", StartedAt: now, FinishedAt: now.Add(2 * time.Second)})
 			})
 			wg.Wait()
 		})
 
 		got := buf.String()
-		if !strings.Contains(got, "[+] Updating 3 image(s)...\n") {
-			t.Fatalf("expected Updating header, got:\n%s", got)
+		if !strings.Contains(got, "[+] Updating 4 container(s)...\n") {
+			t.Fatalf("expected Updating 4 container(s) header, got:\n%s", got)
 		}
-		if !strings.Contains(got, "nginx") || !strings.Contains(got, "Updated") {
-			t.Fatalf("expected nginx Updated line, got:\n%s", got)
+		if !strings.Contains(got, "web-a") || !strings.Contains(got, "Updated") {
+			t.Fatalf("expected web-a Updated line, got:\n%s", got)
+		}
+		if !strings.Contains(got, "web-b") || !strings.Contains(got, "· ") || !strings.Contains(got, "Skipped") {
+			t.Fatalf("expected web-b Skipped line, got:\n%s", got)
 		}
 		if !strings.Contains(got, "caddy") || !strings.Contains(got, "Error: restart failed") {
-			t.Fatalf("expected caddy error line, got:\n%s", got)
+			t.Fatalf("expected sanitized caddy error line, got:\n%s", got)
 		}
 		if !strings.Contains(got, "  (1 up to date)\n") {
 			t.Fatalf("expected up-to-date summary line, got:\n%s", got)
 		}
 	})
 
-	t.Run("noRestart true uses Pulling header and Pulled lines", func(t *testing.T) {
+	t.Run("noRestart true uses Pulling container header and Pulled lines", func(t *testing.T) {
 		var buf bytes.Buffer
-		runPlainUI(&buf, targets[:2], true, func(onUpdate func(idx int, snap PullSnapshot)) {
+		runPlainUI(&buf, targets[:2], true, func(onContainer func(targetIdx, containerIdx int, snap ContainerSnapshot)) {
 			var wg sync.WaitGroup
 			wg.Go(func() {
-				onUpdate(0, PullSnapshot{State: StatePulled, StartedAt: now, FinishedAt: now.Add(time.Second)})
+				onContainer(0, 0, ContainerSnapshot{State: ContainerPulled, StartedAt: now, FinishedAt: now.Add(time.Second)})
+				onContainer(0, 1, ContainerSnapshot{State: ContainerPulled, StartedAt: now, FinishedAt: now.Add(time.Second)})
 			})
 			wg.Go(func() {
-				onUpdate(1, PullSnapshot{State: StateUpToDate, StartedAt: now, FinishedAt: now.Add(500 * time.Millisecond)})
+				onContainer(1, 0, ContainerSnapshot{State: ContainerUpToDate, StartedAt: now, FinishedAt: now.Add(500 * time.Millisecond)})
 			})
 			wg.Wait()
 		})
 
 		got := buf.String()
-		if !strings.Contains(got, "[+] Pulling 2 image(s)...\n") {
-			t.Fatalf("expected Pulling header, got:\n%s", got)
+		if !strings.Contains(got, "[+] Pulling 3 container(s)...\n") {
+			t.Fatalf("expected Pulling 3 container(s) header, got:\n%s", got)
 		}
-		if !strings.Contains(got, "nginx") || !strings.Contains(got, "Pulled") {
-			t.Fatalf("expected nginx Pulled line, got:\n%s", got)
+		if !strings.Contains(got, "web-a") || !strings.Contains(got, "web-b") || !strings.Contains(got, "Pulled") {
+			t.Fatalf("expected web-a and web-b Pulled lines, got:\n%s", got)
 		}
 		if !strings.Contains(got, "  (1 up to date)\n") {
 			t.Fatalf("expected up-to-date summary line, got:\n%s", got)
 		}
 	})
 
-	t.Run("empty ErrorMsg falls back to pull failed", func(t *testing.T) {
+	t.Run("empty Detail falls back to pull failed", func(t *testing.T) {
 		var buf bytes.Buffer
-		runPlainUI(&buf, targets[:1], false, func(onUpdate func(idx int, snap PullSnapshot)) {
-			onUpdate(0, PullSnapshot{State: StateError, ErrorMsg: "", StartedAt: now, FinishedAt: now.Add(time.Second)})
+		runPlainUI(&buf, targets[2:], false, func(onContainer func(targetIdx, containerIdx int, snap ContainerSnapshot)) {
+			onContainer(0, 0, ContainerSnapshot{State: ContainerError, Detail: "  \n ", StartedAt: now, FinishedAt: now.Add(time.Second)})
 		})
 
 		got := buf.String()
@@ -271,22 +523,30 @@ func TestRunUIFallsBackToPlainOnDumbTerm(t *testing.T) {
 	t.Setenv("TERM", "dumb")
 
 	var buf bytes.Buffer
-	targets := []PullTarget{{DisplayName: "nginx", Image: "docker.io/library/nginx:latest"}}
+	targets := []PullTarget{{
+		DisplayName: "nginx",
+		Image:       "docker.io/library/nginx:latest",
+		Containers:  []ContainerInfo{{Name: "nginx", Unit: "nginx.service"}},
+	}}
 	now := time.Now()
 
-	snaps, canceled, err := RunUI(context.Background(), nil, &buf, targets, false, false, func(onUpdate func(int, PullSnapshot)) {
-		onUpdate(0, PullSnapshot{State: StateUpdated, StartedAt: now, FinishedAt: now.Add(time.Second)})
-	})
+	snaps, canceled, err := RunUI(context.Background(), nil, &buf, targets, false, false,
+		func(onPull func(int, PullSnapshot, []ContainerSnapshot), onContainer func(int, int, ContainerSnapshot)) {
+			onPull(0, PullSnapshot{State: StatePulled, StartedAt: now, FinishedAt: now.Add(time.Second)},
+				[]ContainerSnapshot{{State: ContainerRestarting, StartedAt: now}})
+			onContainer(0, 0, ContainerSnapshot{State: ContainerUpdated, StartedAt: now, FinishedAt: now.Add(2 * time.Second)})
+		},
+	)
 	if err != nil {
 		t.Fatalf("RunUI() unexpected error: %v", err)
 	}
 	if canceled {
 		t.Fatalf("expected canceled=false")
 	}
-	if len(snaps) != 1 || snaps[0].State != StateUpdated {
+	if len(snaps) != 1 || snaps[0].State != StatePulled {
 		t.Fatalf("unexpected snaps: %+v", snaps)
 	}
-	if !strings.Contains(buf.String(), "[+] Updating 1 image(s)...") {
+	if !strings.Contains(buf.String(), "[+] Updating 1 container(s)...") {
 		t.Fatalf("expected plain UI output on TERM=dumb, got:\n%s", buf.String())
 	}
 }
@@ -323,13 +583,35 @@ func TestDisplayWidthHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("computeNameWidth measures terminal cell width", func(t *testing.T) {
-		// 6 CJK chars = 12 display cells (18 bytes)
-		targets := []PullTarget{
-			{DisplayName: "中文容器名称"},
+	t.Run("computeTUINameWidth measures N==1 without indent and N>1 with 2-space indent", func(t *testing.T) {
+		// 6 CJK chars = 12 display cells (18 bytes); single-container target gets no +2 indent.
+		single := []PullTarget{
+			{DisplayName: "中文容器名称", Containers: []ContainerInfo{{Name: "中文容器名称"}}},
 		}
-		if got := computeNameWidth(targets); got != 12 {
-			t.Fatalf("computeNameWidth() = %d, want 12", got)
+		if got := computeTUINameWidth(single); got != 12 {
+			t.Fatalf("computeTUINameWidth(single) = %d, want 12", got)
+		}
+
+		shared := []PullTarget{
+			{
+				DisplayName: "img:1",
+				Containers:  []ContainerInfo{{Name: "中文容器名称"}, {Name: "a"}},
+			},
+		}
+		if got := computeTUINameWidth(shared); got != 14 {
+			t.Fatalf("computeTUINameWidth(shared) = %d, want 14", got)
+		}
+	})
+
+	t.Run("computePlainNameWidth measures container names only", func(t *testing.T) {
+		targets := []PullTarget{
+			{
+				DisplayName: "very-long-display-name-ignored",
+				Containers:  []ContainerInfo{{Name: "中文容器名称"}, {Name: "web-a"}},
+			},
+		}
+		if got := computePlainNameWidth(targets); got != 12 {
+			t.Fatalf("computePlainNameWidth() = %d, want 12", got)
 		}
 	})
 

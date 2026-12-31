@@ -22,9 +22,7 @@ type PullState int
 const (
 	StatePending PullState = iota
 	StateRunning
-	StateRestarting
 	StatePulled
-	StateUpdated
 	StateUpToDate
 	StateError
 )
@@ -41,6 +39,26 @@ type PullSnapshot struct {
 	ErrorMsg       string
 	StartedAt      time.Time
 	FinishedAt     time.Time
+}
+
+type ContainerState int
+
+const (
+	ContainerPending ContainerState = iota
+	ContainerRestarting
+	ContainerRollingBack
+	ContainerPulled
+	ContainerUpdated
+	ContainerUpToDate
+	ContainerSkipped
+	ContainerError
+)
+
+type ContainerSnapshot struct {
+	State      ContainerState
+	Detail     string
+	StartedAt  time.Time
+	FinishedAt time.Time
 }
 
 type blobProgress struct {

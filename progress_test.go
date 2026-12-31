@@ -163,8 +163,11 @@ exit 1
 		t.Fatalf("expected PulledImageID %q, got %q", newID, snap.PulledImageID)
 	}
 
-	updated := selectUpdatedContainersForTarget(target, snap)
-	if len(updated) != 1 || updated[0].Unit != "nginx.service" {
-		t.Fatalf("expected nginx.service to be selected for update, got %+v", updated)
+	stale, staleIdx, upToDateIdx := partitionTargetContainers(target, snap)
+	if len(stale) != 1 || stale[0].Unit != "nginx.service" {
+		t.Fatalf("expected nginx.service to be selected for update, got %+v", stale)
+	}
+	if len(staleIdx) != 1 || staleIdx[0] != 0 || len(upToDateIdx) != 0 {
+		t.Fatalf("unexpected indices: staleIdx=%v upToDateIdx=%v", staleIdx, upToDateIdx)
 	}
 }

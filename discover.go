@@ -37,8 +37,8 @@ type ContainerInfo struct {
 	Policy  string
 }
 
-// PullTarget is a deduplicated (image, authfile) pair to pull before restarting
-// affected systemd units.
+// PullTarget is a deduplicated image to pull before restarting affected systemd
+// units.
 type PullTarget struct {
 	Image       string
 	Authfile    string
@@ -61,11 +61,12 @@ func (t PullTarget) HasSameImageID(imageID string) bool {
 	return true
 }
 
-// DiscoverResult holds the deduplicated registry pull targets and any
-// local-policy auto-update containers.
+// DiscoverResult holds the deduplicated registry pull targets, any
+// local-policy auto-update containers, and non-fatal discovery warnings.
 type DiscoverResult struct {
 	Targets         []PullTarget
 	LocalContainers []ContainerInfo
+	Warnings        []string
 }
 
 // Discover inspects running containers via `podman ps` and builds the
@@ -98,12 +99,12 @@ func parseContainers(data []byte, defaultAuthfile string) (DiscoverResult, error
 		defaultAuthfile = os.Getenv("REGISTRY_AUTH_FILE")
 	}
 
-	type targetKey struct {
-		image    string
-		authfile string
+	type targetGroup struct {
+		target         PullTarget
+		explicitLabels []string
 	}
 
-	byKey := make(map[targetKey]*PullTarget)
+	byImage := make(map[string]*targetGroup)
 	var res DiscoverResult
 
 	for _, c := range containers {
@@ -137,30 +138,55 @@ func parseContainers(data []byte, defaultAuthfile string) (DiscoverResult, error
 			continue
 		}
 
-		authfile := defaultAuthfile
-		if v, ok := c.Labels[labelAutoUpdateAuthfile]; ok && v != "" {
-			authfile = v
-		}
-
-		key := targetKey{image: c.Image, authfile: authfile}
-		t, ok := byKey[key]
+		g, ok := byImage[c.Image]
 		if !ok {
-			t = &PullTarget{
-				Image:    c.Image,
-				Authfile: authfile,
+			g = &targetGroup{
+				target: PullTarget{
+					Image: c.Image,
+				},
 			}
-			byKey[key] = t
+			byImage[c.Image] = g
 		}
-		t.Containers = append(t.Containers, info)
+		if v, ok := c.Labels[labelAutoUpdateAuthfile]; ok && v != "" {
+			g.explicitLabels = append(g.explicitLabels, v)
+		}
+		g.target.Containers = append(g.target.Containers, info)
 	}
 
-	res.Targets = make([]PullTarget, 0, len(byKey))
-	for _, t := range byKey {
+	res.Targets = make([]PullTarget, 0, len(byImage))
+	for image, g := range byImage {
+		t := g.target
+		if len(g.explicitLabels) > 0 {
+			slices.Sort(g.explicitLabels)
+			unique := slices.Compact(g.explicitLabels)
+			t.Authfile = unique[0]
+			if len(unique) > 1 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf(
+					"warning: conflicting %s labels for %s: using %s (ignoring %s)",
+					labelAutoUpdateAuthfile, image, unique[0], strings.Join(unique[1:], ", "),
+				))
+			}
+		} else {
+			t.Authfile = defaultAuthfile
+		}
 		slices.SortFunc(t.Containers, func(a, b ContainerInfo) int {
 			return strings.Compare(a.Name, b.Name)
 		})
 		t.DisplayName = formatDisplayName(t.Containers, t.Image)
-		res.Targets = append(res.Targets, *t)
+		res.Targets = append(res.Targets, t)
+	}
+	slices.Sort(res.Warnings)
+
+	nameCounts := make(map[string]int)
+	for _, t := range res.Targets {
+		if len(t.Containers) > 1 {
+			nameCounts[t.DisplayName]++
+		}
+	}
+	for i := range res.Targets {
+		if len(res.Targets[i].Containers) > 1 && nameCounts[res.Targets[i].DisplayName] > 1 {
+			res.Targets[i].DisplayName = res.Targets[i].Image
+		}
 	}
 
 	slices.SortFunc(res.Targets, func(a, b PullTarget) int {
@@ -174,13 +200,10 @@ func parseContainers(data []byte, defaultAuthfile string) (DiscoverResult, error
 }
 
 func formatDisplayName(containers []ContainerInfo, image string) string {
-	if len(containers) == 0 {
-		return shortImageName(image)
-	}
 	if len(containers) == 1 {
 		return containers[0].Name
 	}
-	return fmt.Sprintf("%s (+%d)", containers[0].Name, len(containers)-1)
+	return shortImageName(image)
 }
 
 func shortImageName(image string) string {

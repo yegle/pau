@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/spinner"
@@ -22,23 +23,32 @@ const (
 )
 
 var (
-	styleBold  = lipgloss.NewStyle().Bold(true)
-	styleDim   = lipgloss.NewStyle().Faint(true)
-	styleRed   = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	styleGreen = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
-	styleCyan  = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	styleBold   = lipgloss.NewStyle().Bold(true)
+	styleDim    = lipgloss.NewStyle().Faint(true)
+	styleRed    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	styleGreen  = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	styleYellow = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	styleCyan   = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 )
 
 type pullUpdateMsg struct {
-	idx  int
-	snap PullSnapshot
+	targetIdx  int
+	snap       PullSnapshot
+	containers []ContainerSnapshot
+}
+
+type containerUpdateMsg struct {
+	targetIdx    int
+	containerIdx int
+	snap         ContainerSnapshot
 }
 
 type pullsDoneMsg struct{}
 
 type pullModel struct {
 	targets   []PullTarget
-	snaps     []PullSnapshot
+	pullSnaps []PullSnapshot
+	ctrSnaps  [][]ContainerSnapshot
 	nameWidth int
 	width     int
 	startedAt time.Time
@@ -51,14 +61,15 @@ type pullModel struct {
 }
 
 func newPullModel(targets []PullTarget, cancel context.CancelFunc, noRestart bool) pullModel {
-	snaps := make([]PullSnapshot, len(targets))
-	for i := range snaps {
-		snaps[i] = PullSnapshot{State: StatePending, Stage: "Waiting"}
+	pullSnaps := make([]PullSnapshot, len(targets))
+	ctrSnaps := make([][]ContainerSnapshot, len(targets))
+	for i, t := range targets {
+		pullSnaps[i] = PullSnapshot{State: StatePending, Stage: "Waiting"}
+		ctrSnaps[i] = make([]ContainerSnapshot, len(t.Containers))
 	}
 
 	s := spinner.New(
 		spinner.WithSpinner(spinner.MiniDot),
-		spinner.WithStyle(styleCyan),
 	)
 	b := progress.New(
 		progress.WithWidth(barWidth),
@@ -68,8 +79,9 @@ func newPullModel(targets []PullTarget, cancel context.CancelFunc, noRestart boo
 
 	return pullModel{
 		targets:   targets,
-		snaps:     snaps,
-		nameWidth: computeNameWidth(targets),
+		pullSnaps: pullSnaps,
+		ctrSnaps:  ctrSnaps,
+		nameWidth: computeTUINameWidth(targets),
 		width:     100,
 		startedAt: time.Now(),
 		spinner:   s,
@@ -106,8 +118,17 @@ func (m pullModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
 	case pullUpdateMsg:
-		if msg.idx >= 0 && msg.idx < len(m.snaps) {
-			m.snaps[msg.idx] = msg.snap
+		if msg.targetIdx >= 0 && msg.targetIdx < len(m.pullSnaps) {
+			m.pullSnaps[msg.targetIdx] = msg.snap
+			if msg.containers != nil && len(msg.containers) == len(m.ctrSnaps[msg.targetIdx]) {
+				m.ctrSnaps[msg.targetIdx] = msg.containers
+			}
+		}
+		return m, nil
+	case containerUpdateMsg:
+		if msg.targetIdx >= 0 && msg.targetIdx < len(m.ctrSnaps) &&
+			msg.containerIdx >= 0 && msg.containerIdx < len(m.ctrSnaps[msg.targetIdx]) {
+			m.ctrSnaps[msg.targetIdx][msg.containerIdx] = msg.snap
 		}
 		return m, nil
 	case pullsDoneMsg:
@@ -120,15 +141,19 @@ func (m pullModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m pullModel) View() tea.View {
 	var b strings.Builder
 
-	doneCount := 0
-	upToDateCount := 0
-	for _, s := range m.snaps {
-		switch s.State {
-		case StatePulled, StateUpdated, StateError:
-			doneCount++
-		case StateUpToDate:
-			doneCount++
-			upToDateCount++
+	totalContainers := 0
+	doneContainers := 0
+	upToDateContainers := 0
+	for i := range m.ctrSnaps {
+		for _, cs := range m.ctrSnaps[i] {
+			totalContainers++
+			switch cs.State {
+			case ContainerPulled, ContainerUpdated, ContainerSkipped, ContainerError:
+				doneContainers++
+			case ContainerUpToDate:
+				doneContainers++
+				upToDateContainers++
+			}
 		}
 	}
 
@@ -136,7 +161,7 @@ func (m pullModel) View() tea.View {
 	if m.noRestart {
 		headerVerb = "Pulling"
 	}
-	if doneCount == len(m.targets) {
+	if doneContainers == totalContainers {
 		if m.noRestart {
 			headerVerb = "Pulled"
 		} else {
@@ -144,78 +169,179 @@ func (m pullModel) View() tea.View {
 		}
 	}
 	meta := fmt.Sprintf("(%.1fs)", time.Since(m.startedAt).Seconds())
-	if upToDateCount > 0 {
-		meta = fmt.Sprintf("· %d up to date (%.1fs)", upToDateCount, time.Since(m.startedAt).Seconds())
+	if upToDateContainers > 0 {
+		meta = fmt.Sprintf("· %d up to date (%.1fs)", upToDateContainers, time.Since(m.startedAt).Seconds())
 	}
 	fmt.Fprintf(&b, "%s %s\n",
-		styleBold.Render(fmt.Sprintf("[+] %s %d/%d", headerVerb, doneCount, len(m.targets))),
+		styleBold.Render(fmt.Sprintf("[+] %s %d/%d", headerVerb, doneContainers, totalContainers)),
 		styleDim.Render(meta),
 	)
 
 	spinView := m.spinner.View()
 	maxWidth := max(m.width-1, 40)
 	for i, t := range m.targets {
-		if m.snaps[i].State == StateUpToDate {
+		switch len(t.Containers) {
+		case 0:
 			continue
+		case 1:
+			cs := m.ctrSnaps[i][0]
+			if cs.State == ContainerUpToDate {
+				continue
+			}
+			if cs.State != ContainerPending && m.pullSnaps[i].State != StateError {
+				b.WriteString(m.formatContainerRow(t.DisplayName, false, cs, false, spinView, maxWidth))
+			} else {
+				b.WriteString(m.formatRow(t.DisplayName, m.pullSnaps[i], false, spinView, maxWidth))
+			}
+			b.WriteByte('\n')
+		default:
+			allUpToDate := true
+			for _, cs := range m.ctrSnaps[i] {
+				if cs.State != ContainerUpToDate {
+					allUpToDate = false
+					break
+				}
+			}
+			if allUpToDate {
+				continue
+			}
+			pullFailed := m.pullSnaps[i].State == StateError
+			b.WriteString(m.formatRow(t.DisplayName, m.pullSnaps[i], true, spinView, maxWidth))
+			b.WriteByte('\n')
+			for j, c := range t.Containers {
+				cs := m.ctrSnaps[i][j]
+				if cs.State == ContainerUpToDate {
+					continue
+				}
+				if cs.State == ContainerPending && cs.StartedAt.IsZero() {
+					cs.StartedAt = m.pullSnaps[i].StartedAt
+				}
+				b.WriteString(m.formatContainerRow(c.Name, true, cs, pullFailed, spinView, maxWidth))
+				b.WriteByte('\n')
+			}
 		}
-		b.WriteString(m.formatRow(t.DisplayName, m.snaps[i], spinView, maxWidth))
-		b.WriteByte('\n')
 	}
 
 	return tea.NewView(b.String())
 }
 
-func (m pullModel) formatRow(name string, snap PullSnapshot, spinView string, maxWidth int) string {
-	dispName := truncate(name, m.nameWidth)
-	paddedName := padRight(dispName, m.nameWidth)
-
+func (m pullModel) formatRow(name string, snap PullSnapshot, isParent bool, spinView string, maxWidth int) string {
 	var icon, detail string
+	var styleDetail func(...string) string
 	switch snap.State {
 	case StatePending:
 		icon = styleDim.Render("·")
 		detail = styleDim.Render("Waiting")
+		styleDetail = styleDim.Render
 	case StateRunning:
-		icon = spinView
+		icon = styleCyan.Render(spinView)
 		detail = m.formatRunningDetail(snap)
-	case StateRestarting:
-		icon = spinView
-		detail = styleCyan.Render("Restarting...")
 	case StatePulled:
 		icon = styleGreen.Render("✔")
 		detail = styleGreen.Render("Pulled")
-	case StateUpdated:
-		icon = styleGreen.Render("✔")
-		detail = styleGreen.Render("Updated")
+		styleDetail = styleGreen.Render
 	case StateError:
 		icon = styleRed.Render("✗")
-		msg := snap.ErrorMsg
-		if msg == "" {
-			msg = "pull failed"
+		msg := sanitizeLine(snap.ErrorMsg)
+		if isParent {
+			if msg == "" {
+				detail = styleRed.Render("pull failed")
+			} else {
+				detail = styleRed.Render("pull failed: " + msg)
+			}
+		} else {
+			if msg == "" {
+				msg = "pull failed"
+			}
+			detail = styleRed.Render("Error: " + msg)
 		}
-		detail = styleRed.Render("Error: " + msg)
+		styleDetail = styleRed.Render
 	}
+
+	return m.formatAlignedRow(name, false, icon, detail, styleDetail, snap.StartedAt, snap.FinishedAt, maxWidth)
+}
+
+func (m pullModel) formatContainerRow(name string, indented bool, snap ContainerSnapshot, pullFailed bool, spinView string, maxWidth int) string {
+	var icon, detail string
+	var styleDetail func(...string) string
+	if pullFailed {
+		icon = styleRed.Render("✗")
+		detail = styleRed.Render("aborted, nothing changed")
+		styleDetail = styleRed.Render
+	} else {
+		switch snap.State {
+		case ContainerPending:
+			icon = styleDim.Render("·")
+			detail = styleDim.Render("(pending)")
+			styleDetail = styleDim.Render
+		case ContainerRestarting:
+			icon = styleCyan.Render(spinView)
+			detail = styleCyan.Render("Restarting...")
+			styleDetail = styleCyan.Render
+		case ContainerRollingBack:
+			icon = styleYellow.Render(spinView)
+			detail = styleYellow.Render("Rolling back...")
+			styleDetail = styleYellow.Render
+		case ContainerPulled:
+			icon = styleGreen.Render("✔")
+			detail = styleGreen.Render("Pulled")
+			styleDetail = styleGreen.Render
+		case ContainerUpdated:
+			icon = styleGreen.Render("✔")
+			detail = styleGreen.Render("Updated")
+			styleDetail = styleGreen.Render
+		case ContainerSkipped:
+			icon = styleDim.Render("·")
+			detail = styleDim.Render("Skipped")
+			styleDetail = styleDim.Render
+		case ContainerError:
+			icon = styleRed.Render("✗")
+			msg := sanitizeLine(snap.Detail)
+			if msg == "" {
+				msg = "pull failed"
+			}
+			detail = styleRed.Render("Error: " + msg)
+			styleDetail = styleRed.Render
+		}
+	}
+
+	return m.formatAlignedRow(name, indented, icon, detail, styleDetail, snap.StartedAt, snap.FinishedAt, maxWidth)
+}
+
+func (m pullModel) formatAlignedRow(
+	name string,
+	indented bool,
+	icon string,
+	detail string,
+	styleDetail func(...string) string,
+	startedAt, finishedAt time.Time,
+	maxWidth int,
+) string {
+	lead := " "
+	nameCol := m.nameWidth
+	if indented {
+		// 2-space child indent preserves identical prefixWidth = 5 + m.nameWidth.
+		lead = "   "
+		nameCol = max(m.nameWidth-2, 1)
+	}
+	dispName := truncate(sanitizeLine(name), nameCol)
+	paddedName := padRight(dispName, nameCol)
 
 	timeStr := ""
-	if !snap.StartedAt.IsZero() {
-		timeStr = fmt.Sprintf("%.1fs", elapsed(snap).Seconds())
+	if !startedAt.IsZero() {
+		timeStr = fmt.Sprintf("%.1fs", elapsed(startedAt, finishedAt).Seconds())
 	}
 
-	// Layout: " <icon> <paddedName>  <detail> ... <timeStr>"
-	prefixWidth := 1 + 1 + 1 + m.nameWidth + 2
+	prefixWidth := len(lead) + 1 + 1 + nameCol + 2
 	timeWidth := len(timeStr)
 	availDetail := max(maxWidth-prefixWidth-timeWidth-2, 8)
 
 	detailWidth := lipgloss.Width(detail)
 	if detailWidth > availDetail {
 		plain := truncate(ansiRE.ReplaceAllString(detail, ""), availDetail)
-		switch snap.State {
-		case StateError:
-			detail = styleRed.Render(plain)
-		case StatePulled, StateUpdated:
-			detail = styleGreen.Render(plain)
-		case StateRestarting:
-			detail = styleCyan.Render(plain)
-		default:
+		if styleDetail != nil {
+			detail = styleDetail(plain)
+		} else {
 			detail = plain
 		}
 		detailWidth = lipgloss.Width(detail)
@@ -223,8 +349,8 @@ func (m pullModel) formatRow(name string, snap PullSnapshot, spinView string, ma
 
 	gap := max(maxWidth-prefixWidth-detailWidth-timeWidth, 1)
 
-	return fmt.Sprintf(" %s %s  %s%s%s",
-		icon, paddedName, detail, strings.Repeat(" ", gap), styleDim.Render(timeStr))
+	return fmt.Sprintf("%s%s %s  %s%s%s",
+		lead, icon, paddedName, detail, strings.Repeat(" ", gap), styleDim.Render(timeStr))
 }
 
 func (m pullModel) formatRunningDetail(snap PullSnapshot) string {
@@ -264,21 +390,29 @@ func RunUI(
 	targets []PullTarget,
 	plain bool,
 	noRestart bool,
-	runWorkers func(onUpdate func(idx int, snap PullSnapshot)),
-) (snaps []PullSnapshot, canceled bool, err error) {
-	snaps = make([]PullSnapshot, len(targets))
+	runWorkers func(
+		onPull func(targetIdx int, snap PullSnapshot, containers []ContainerSnapshot),
+		onContainer func(targetIdx, containerIdx int, snap ContainerSnapshot),
+	),
+) (pullSnaps []PullSnapshot, canceled bool, err error) {
+	pullSnaps = make([]PullSnapshot, len(targets))
 	var snapsMu sync.Mutex
 
 	if !shouldUseTUI(out, os.Stdin, plain, os.Getenv("TERM")) {
-		runPlainUI(out, targets, noRestart, func(onUpdate func(int, PullSnapshot)) {
-			runWorkers(func(idx int, snap PullSnapshot) {
-				snapsMu.Lock()
-				snaps[idx] = snap
-				snapsMu.Unlock()
-				onUpdate(idx, snap)
-			})
+		runPlainUI(out, targets, noRestart, func(onContainer func(int, int, ContainerSnapshot)) {
+			runWorkers(
+				func(targetIdx int, snap PullSnapshot, containers []ContainerSnapshot) {
+					snapsMu.Lock()
+					pullSnaps[targetIdx] = snap
+					snapsMu.Unlock()
+					for containerIdx, cs := range containers {
+						onContainer(targetIdx, containerIdx, cs)
+					}
+				},
+				onContainer,
+			)
 		})
-		return snaps, ctx.Err() != nil, nil
+		return pullSnaps, ctx.Err() != nil, nil
 	}
 
 	model := newPullModel(targets, cancel, noRestart)
@@ -286,12 +420,17 @@ func RunUI(
 
 	var workerWG sync.WaitGroup
 	workerWG.Go(func() {
-		runWorkers(func(idx int, snap PullSnapshot) {
-			snapsMu.Lock()
-			snaps[idx] = snap
-			snapsMu.Unlock()
-			p.Send(pullUpdateMsg{idx: idx, snap: snap})
-		})
+		runWorkers(
+			func(targetIdx int, snap PullSnapshot, containers []ContainerSnapshot) {
+				snapsMu.Lock()
+				pullSnaps[targetIdx] = snap
+				snapsMu.Unlock()
+				p.Send(pullUpdateMsg{targetIdx: targetIdx, snap: snap, containers: containers})
+			},
+			func(targetIdx, containerIdx int, snap ContainerSnapshot) {
+				p.Send(containerUpdateMsg{targetIdx: targetIdx, containerIdx: containerIdx, snap: snap})
+			},
+		)
 		p.Send(pullsDoneMsg{})
 	})
 
@@ -304,44 +443,58 @@ func RunUI(
 	if ctx.Err() != nil {
 		canceled = true
 	}
-	return snaps, canceled, runErr
+	return pullSnaps, canceled, runErr
 }
 
-func runPlainUI(out io.Writer, targets []PullTarget, noRestart bool, runWorkers func(onUpdate func(idx int, snap PullSnapshot))) {
-	nameWidth := computeNameWidth(targets)
+func runPlainUI(
+	out io.Writer,
+	targets []PullTarget,
+	noRestart bool,
+	runWorkers func(onContainer func(targetIdx, containerIdx int, snap ContainerSnapshot)),
+) {
+	nameWidth := computePlainNameWidth(targets)
+	totalContainers := 0
+	prevStates := make([][]ContainerState, len(targets))
+	for i, t := range targets {
+		totalContainers += len(t.Containers)
+		prevStates[i] = make([]ContainerState, len(t.Containers))
+	}
+
 	verb := "Updating"
 	if noRestart {
 		verb = "Pulling"
 	}
-	fmt.Fprintf(out, "[+] %s %d image(s)...\n", verb, len(targets))
+	fmt.Fprintf(out, "[+] %s %d container(s)...\n", verb, totalContainers)
 
 	var mu sync.Mutex
-	prevStates := make([]PullState, len(targets))
 	upToDate := 0
 
-	runWorkers(func(idx int, snap PullSnapshot) {
+	runWorkers(func(targetIdx, containerIdx int, snap ContainerSnapshot) {
 		mu.Lock()
 		defer mu.Unlock()
-		prev := prevStates[idx]
-		prevStates[idx] = snap.State
-		if snap.State != prev && snap.State == StateUpToDate {
-			upToDate++
-		}
-
+		prev := prevStates[targetIdx][containerIdx]
 		if snap.State == prev {
 			return
 		}
+		prevStates[targetIdx][containerIdx] = snap.State
+		name := padRight(sanitizeLine(targets[targetIdx].Containers[containerIdx].Name), nameWidth)
+		dur := elapsed(snap.StartedAt, snap.FinishedAt).Seconds()
+
 		switch snap.State {
-		case StatePulled:
-			fmt.Fprintf(out, "  ✔ %s Pulled (%.1fs)\n", padRight(targets[idx].DisplayName, nameWidth), elapsed(snap).Seconds())
-		case StateUpdated:
-			fmt.Fprintf(out, "  ✔ %s Updated (%.1fs)\n", padRight(targets[idx].DisplayName, nameWidth), elapsed(snap).Seconds())
-		case StateError:
-			msg := snap.ErrorMsg
+		case ContainerUpToDate:
+			upToDate++
+		case ContainerPulled:
+			fmt.Fprintf(out, "  ✔ %s Pulled (%.1fs)\n", name, dur)
+		case ContainerUpdated:
+			fmt.Fprintf(out, "  ✔ %s Updated (%.1fs)\n", name, dur)
+		case ContainerSkipped:
+			fmt.Fprintf(out, "  · %s Skipped (%.1fs)\n", name, dur)
+		case ContainerError:
+			msg := sanitizeLine(snap.Detail)
 			if msg == "" {
 				msg = "pull failed"
 			}
-			fmt.Fprintf(out, "  ✗ %s Error: %s (%.1fs)\n", padRight(targets[idx].DisplayName, nameWidth), msg, elapsed(snap).Seconds())
+			fmt.Fprintf(out, "  ✗ %s Error: %s (%.1fs)\n", name, msg, dur)
 		}
 	})
 
@@ -350,17 +503,50 @@ func runPlainUI(out io.Writer, targets []PullTarget, noRestart bool, runWorkers 
 	}
 }
 
-func computeNameWidth(targets []PullTarget) int {
+func computeTUINameWidth(targets []PullTarget) int {
 	nameWidth := 0
 	for _, t := range targets {
-		if n := lipgloss.Width(t.DisplayName); n > nameWidth {
+		if n := lipgloss.Width(sanitizeLine(t.DisplayName)); n > nameWidth {
 			nameWidth = n
+		}
+		if len(t.Containers) > 1 {
+			for _, c := range t.Containers {
+				if n := 2 + lipgloss.Width(sanitizeLine(c.Name)); n > nameWidth {
+					nameWidth = n
+				}
+			}
 		}
 	}
 	if nameWidth > maxNameColumn {
 		nameWidth = maxNameColumn
 	}
 	return max(nameWidth, 10)
+}
+
+func computePlainNameWidth(targets []PullTarget) int {
+	nameWidth := 0
+	for _, t := range targets {
+		for _, c := range t.Containers {
+			if n := lipgloss.Width(sanitizeLine(c.Name)); n > nameWidth {
+				nameWidth = n
+			}
+		}
+	}
+	if nameWidth > maxNameColumn {
+		nameWidth = maxNameColumn
+	}
+	return max(nameWidth, 10)
+}
+
+func sanitizeLine(s string) string {
+	s = ansiRE.ReplaceAllString(s, "")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func padRight(s string, width int) string {
@@ -371,14 +557,14 @@ func padRight(s string, width int) string {
 	return s + strings.Repeat(" ", width-w)
 }
 
-func elapsed(snap PullSnapshot) time.Duration {
-	if snap.StartedAt.IsZero() {
+func elapsed(startedAt, finishedAt time.Time) time.Duration {
+	if startedAt.IsZero() {
 		return 0
 	}
-	if !snap.FinishedAt.IsZero() {
-		return snap.FinishedAt.Sub(snap.StartedAt)
+	if !finishedAt.IsZero() {
+		return finishedAt.Sub(startedAt)
 	}
-	return time.Since(snap.StartedAt)
+	return time.Since(startedAt)
 }
 
 func truncate(s string, maxWidth int) string {

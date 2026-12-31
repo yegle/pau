@@ -335,3 +335,151 @@ func TestWriteEmptyDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestRunTargetWorker(t *testing.T) {
+	now := time.Now()
+	oldID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	newID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	t.Run("partial up-to-date with no-restart delivers atomic StatePulled", func(t *testing.T) {
+		target := PullTarget{
+			DisplayName: "nginx:latest",
+			Image:       "docker.io/library/nginx:latest",
+			Containers: []ContainerInfo{
+				{ID: "1", Name: "web-a", Unit: "web-a.service", Image: "docker.io/library/nginx:latest", ImageID: newID, Policy: "registry"},
+				{ID: "2", Name: "web-b", Unit: "web-b.service", Image: "docker.io/library/nginx:latest", ImageID: oldID, Policy: "registry"},
+			},
+		}
+		var gotSnap PullSnapshot
+		var gotCtrs []ContainerSnapshot
+		pullCalls := 0
+		runTargetWorker(context.Background(), config{noRestart: true}, nil, target,
+			func(_ context.Context, _ PullTarget, _ func(PullSnapshot)) PullSnapshot {
+				return PullSnapshot{State: StatePulled, PulledImageID: newID, StartedAt: now, FinishedAt: now.Add(time.Second)}
+			},
+			newUnitUpdater(config{}),
+			func(s PullSnapshot, ctrs []ContainerSnapshot) {
+				pullCalls++
+				gotSnap = s
+				gotCtrs = ctrs
+			},
+			func(int, ContainerSnapshot) {
+				t.Errorf("unexpected onContainer call under --no-restart")
+			},
+		)
+		if pullCalls != 1 || gotSnap.State != StatePulled || len(gotCtrs) != 2 {
+			t.Fatalf("unexpected handoff: calls=%d snap=%+v ctrs=%+v", pullCalls, gotSnap, gotCtrs)
+		}
+		if gotCtrs[0].State != ContainerUpToDate || gotCtrs[1].State != ContainerPulled {
+			t.Fatalf("unexpected container states: %+v", gotCtrs)
+		}
+		if gotCtrs[0].StartedAt.IsZero() || gotCtrs[1].StartedAt.IsZero() {
+			t.Fatalf("expected StartedAt set on container snapshots: %+v", gotCtrs)
+		}
+	})
+
+	t.Run("pull failure propagates ErrorMsg verbatim", func(t *testing.T) {
+		target := PullTarget{
+			DisplayName: "nginx:latest",
+			Image:       "docker.io/library/nginx:latest",
+			Containers: []ContainerInfo{
+				{ID: "1", Name: "web-a", Unit: "web-a.service", Image: "docker.io/library/nginx:latest", ImageID: oldID},
+				{ID: "2", Name: "web-b", Unit: "web-b.service", Image: "docker.io/library/nginx:latest", ImageID: oldID},
+			},
+		}
+		var gotSnap PullSnapshot
+		var gotCtrs []ContainerSnapshot
+		runTargetWorker(context.Background(), config{}, nil, target,
+			func(_ context.Context, _ PullTarget, _ func(PullSnapshot)) PullSnapshot {
+				return PullSnapshot{State: StateError, ErrorMsg: "registry timeout", StartedAt: now, FinishedAt: now.Add(time.Second)}
+			},
+			newUnitUpdater(config{}),
+			func(s PullSnapshot, ctrs []ContainerSnapshot) {
+				gotSnap = s
+				gotCtrs = ctrs
+			},
+			func(int, ContainerSnapshot) {},
+		)
+		if gotSnap.State != StateError || len(gotCtrs) != 2 {
+			t.Fatalf("unexpected error handoff: snap=%+v ctrs=%+v", gotSnap, gotCtrs)
+		}
+		for i, cs := range gotCtrs {
+			if cs.State != ContainerError || cs.Detail != "registry timeout" {
+				t.Errorf("ctrs[%d] = %+v, want ContainerError with verbatim detail", i, cs)
+			}
+		}
+	})
+
+	t.Run("same-unit containers fan out unit events to all stale indices", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeSys := filepath.Join(dir, "systemctl")
+		if err := os.WriteFile(fakeSys, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("writing fake systemctl: %v", err)
+		}
+		target := PullTarget{
+			DisplayName: "pod:latest",
+			Image:       "docker.io/library/pod:latest",
+			Containers: []ContainerInfo{
+				{ID: "1111111111111111", Name: "c-new", Unit: "pod.service", Image: "docker.io/library/pod:latest", ImageID: newID, Policy: "registry"},
+				{ID: "2222222222222222", Name: "c-old-1", Unit: "pod.service", Image: "docker.io/library/pod:latest", ImageID: oldID, Policy: "registry"},
+				{ID: "3333333333333333", Name: "c-old-2", Unit: "pod.service", Image: "docker.io/library/pod:latest", ImageID: oldID, Policy: "registry"},
+			},
+		}
+		type evt struct {
+			idx   int
+			state ContainerState
+		}
+		var events []evt
+		runTargetWorker(context.Background(), config{}, nil, target,
+			func(_ context.Context, _ PullTarget, _ func(PullSnapshot)) PullSnapshot {
+				return PullSnapshot{State: StatePulled, PulledImageID: newID, StartedAt: now, FinishedAt: now.Add(time.Second)}
+			},
+			newUnitUpdater(config{systemctlBin: fakeSys}),
+			func(PullSnapshot, []ContainerSnapshot) {},
+			func(idx int, cs ContainerSnapshot) {
+				events = append(events, evt{idx: idx, state: cs.State})
+			},
+		)
+		want := []evt{
+			{idx: 1, state: ContainerRestarting},
+			{idx: 2, state: ContainerRestarting},
+			{idx: 1, state: ContainerUpdated},
+			{idx: 2, state: ContainerUpdated},
+		}
+		if !slices.Equal(events, want) {
+			t.Fatalf("events = %+v, want %+v", events, want)
+		}
+	})
+
+	t.Run("StatePulled with zero stale containers emits StateUpToDate atomically", func(t *testing.T) {
+		target := PullTarget{
+			DisplayName: "nginx:latest",
+			Image:       "docker.io/library/nginx:latest",
+			Containers: []ContainerInfo{
+				{ID: "1", Name: "web-a", Unit: "web-a.service", Image: "docker.io/library/nginx:latest", ImageID: newID},
+				{ID: "2", Name: "web-b", Unit: "web-b.service", Image: "docker.io/library/nginx:latest", ImageID: newID},
+			},
+		}
+		var states []PullState
+		var gotCtrs []ContainerSnapshot
+		runTargetWorker(context.Background(), config{}, nil, target,
+			func(_ context.Context, _ PullTarget, _ func(PullSnapshot)) PullSnapshot {
+				return PullSnapshot{State: StatePulled, PulledImageID: newID, StartedAt: now, FinishedAt: now.Add(time.Second)}
+			},
+			newUnitUpdater(config{}),
+			func(s PullSnapshot, ctrs []ContainerSnapshot) {
+				states = append(states, s.State)
+				gotCtrs = ctrs
+			},
+			func(int, ContainerSnapshot) {
+				t.Errorf("unexpected onContainer call when zero stale")
+			},
+		)
+		if !slices.Equal(states, []PullState{StateUpToDate}) {
+			t.Fatalf("states = %v, want [StateUpToDate]", states)
+		}
+		if len(gotCtrs) != 2 || gotCtrs[0].State != ContainerUpToDate || gotCtrs[1].State != ContainerUpToDate {
+			t.Fatalf("unexpected containers: %+v", gotCtrs)
+		}
+	})
+}

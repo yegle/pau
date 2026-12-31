@@ -20,19 +20,20 @@ type updateReport struct {
 	Updated   string `json:"Updated"`
 }
 
-func selectUpdatedContainersForTarget(t PullTarget, snap PullSnapshot) []ContainerInfo {
+func partitionTargetContainers(t PullTarget, snap PullSnapshot) (stale []ContainerInfo, staleIdx []int, upToDateIdx []int) {
 	if snap.State != StatePulled {
-		return nil
+		return nil, nil, nil
 	}
 	pulledID := normalizeImageID(snap.PulledImageID)
-	var out []ContainerInfo
-	for _, c := range t.Containers {
+	for i, c := range t.Containers {
 		if pulledID != "" && normalizeImageID(c.ImageID) == pulledID {
+			upToDateIdx = append(upToDateIdx, i)
 			continue
 		}
-		out = append(out, c)
+		stale = append(stale, c)
+		staleIdx = append(staleIdx, i)
 	}
-	return out
+	return stale, staleIdx, upToDateIdx
 }
 
 func inspectLocalImageID(ctx context.Context, podmanBin, image string) (string, error) {
@@ -96,10 +97,21 @@ func (u *unitUpdater) lockUnit(unit string) func() {
 	return m.Unlock
 }
 
-// UpdateContainers restarts the systemd units associated with containers whose
-// image changed, mirroring Podman's rollback-on-failure behavior
-// (pkg/autoupdate/autoupdate.go: updateUnit).
-func (u *unitUpdater) UpdateContainers(ctx context.Context, containers []ContainerInfo) (failed bool, errMsg string) {
+// UnitEventFunc receives per-unit lifecycle transitions emitted by UpdateUnits.
+type UnitEventFunc func(unit string, state ContainerState, detail string)
+
+// UpdateUnits restarts the systemd units associated with containers whose image
+// changed sequentially in sorted unit-name order, mirroring Podman's
+// rollback-on-failure behavior (pkg/autoupdate/autoupdate.go: updateUnit). If a
+// unit rolls back an image tag, subsequent unstarted units referencing that
+// image emit ContainerSkipped without restarting onto the reverted tag.
+func (u *unitUpdater) UpdateUnits(ctx context.Context, containers []ContainerInfo, onEvent UnitEventFunc) {
+	emit := func(unit string, state ContainerState, detail string) {
+		if onEvent != nil {
+			onEvent(unit, state, detail)
+		}
+	}
+
 	byUnit := make(map[string][]ContainerInfo)
 	for _, c := range containers {
 		byUnit[c.Unit] = append(byUnit[c.Unit], c)
@@ -111,45 +123,12 @@ func (u *unitUpdater) UpdateContainers(ctx context.Context, containers []Contain
 	}
 	slices.Sort(units)
 
+	revertedImages := make(map[string]bool)
 	var localReports []updateReport
 	var localErrs []string
+	failed := false
 
-	for _, unit := range units {
-		if ctx.Err() != nil {
-			break
-		}
-		ctrs := byUnit[unit]
-		unlock := u.lockUnit(unit)
-		if ctx.Err() != nil {
-			unlock()
-			break
-		}
-
-		status := "true"
-		if err := restartSystemdUnit(ctx, u.cfg.systemctlBin, unit, u.cfg.rootless); err != nil {
-			failed = true
-			localErrs = append(localErrs, fmt.Sprintf("error restarting unit %s: %v", unit, err))
-			if u.cfg.rollback && ctx.Err() == nil {
-				var rbErrs []string
-				status, rbErrs = rollbackUnit(ctx, u.cfg, unit, ctrs)
-				localErrs = append(localErrs, rbErrs...)
-				if errMsg == "" {
-					if status == "rolled back" {
-						errMsg = "restart failed (rolled back)"
-					} else {
-						errMsg = "restart and rollback failed"
-					}
-				}
-			} else {
-				status = "failed"
-				if errMsg == "" {
-					errMsg = "restart failed: " + err.Error()
-				}
-			}
-		}
-
-		unlock()
-
+	appendReports := func(unit string, ctrs []ContainerInfo, status string) {
 		for _, c := range ctrs {
 			shortID := c.ID
 			if len(shortID) > 12 {
@@ -165,6 +144,65 @@ func (u *unitUpdater) UpdateContainers(ctx context.Context, containers []Contain
 		}
 	}
 
+	for _, unit := range units {
+		if ctx.Err() != nil {
+			break
+		}
+		ctrs := byUnit[unit]
+		reverted := false
+		for _, c := range ctrs {
+			if revertedImages[c.Image] {
+				reverted = true
+				break
+			}
+		}
+		if reverted {
+			emit(unit, ContainerSkipped, "")
+			continue
+		}
+
+		unlock := u.lockUnit(unit)
+		if ctx.Err() != nil {
+			unlock()
+			break
+		}
+
+		emit(unit, ContainerRestarting, "")
+		if err := restartSystemdUnit(ctx, u.cfg.systemctlBin, unit, u.cfg.rootless); err != nil {
+			failed = true
+			localErrs = append(localErrs, fmt.Sprintf("error restarting unit %s: %v", unit, err))
+			if u.cfg.rollback && ctx.Err() == nil {
+				emit(unit, ContainerRollingBack, "")
+				status, rbErrs := rollbackUnit(ctx, u.cfg, unit, ctrs)
+				localErrs = append(localErrs, rbErrs...)
+				appendReports(unit, ctrs, status)
+				unitErrMsg := "rollback failed"
+				if status == "rolled back" {
+					unitErrMsg = "rolled back (restart failed)"
+				}
+				for _, c := range ctrs {
+					revertedImages[c.Image] = true
+				}
+				unlock()
+				emit(unit, ContainerError, unitErrMsg)
+				continue
+			}
+
+			appendReports(unit, ctrs, "failed")
+			unitErrMsg := "restart failed: " + err.Error()
+			unlock()
+			emit(unit, ContainerError, unitErrMsg)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+
+		appendReports(unit, ctrs, "true")
+		unlock()
+		emit(unit, ContainerUpdated, "")
+	}
+
 	u.mu.Lock()
 	u.reports = append(u.reports, localReports...)
 	u.errLines = append(u.errLines, localErrs...)
@@ -172,8 +210,6 @@ func (u *unitUpdater) UpdateContainers(ctx context.Context, containers []Contain
 		u.failed = true
 	}
 	u.mu.Unlock()
-
-	return failed, errMsg
 }
 
 func (u *unitUpdater) Reports() []updateReport {
